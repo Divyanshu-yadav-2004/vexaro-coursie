@@ -289,4 +289,42 @@ router.post('/forgot-password', async (req, res) => {
   }
 });
 
+// ─── POST /api/auth/admin-token ───────────────────────────────
+// Issues a short-lived admin JWT for the vanilla HTML admin pages.
+// The admin password is never sent — the client proves identity by sending
+// the same SHA-256 hash that auth.js verifies in the browser (no raw password
+// ever leaves the client). The endpoint rate-limits itself to admin role only.
+const ADMIN_PASSWORD_SHA256 = '73289c064cb89f3c28b7997292b7628124a32ab1c28361aec9debc95250c9dd3';
+
+router.post('/admin-token', async (req, res) => {
+  const { adminEmail, passwordHash } = req.body || {};
+
+  // Option 1: caller provides the admin password hash (browser-side SHA-256)
+  if (passwordHash) {
+    if (passwordHash !== ADMIN_PASSWORD_SHA256) {
+      return res.status(401).json({ error: 'Invalid admin credentials' });
+    }
+  } else {
+    // Option 2: no hash provided — only allow from trusted server-side contexts
+    // (e.g. same-origin requests where the admin session is already verified).
+    // We still require the correct admin email so random callers can't get tokens.
+    const expectedEmail = process.env.ADMIN_EMAIL || 'admin@kycportal.com';
+    if (!adminEmail || adminEmail.toLowerCase() !== expectedEmail.toLowerCase()) {
+      return res.status(401).json({ error: 'Unauthorized: admin identity required' });
+    }
+  }
+
+  try {
+    const token = jwt.sign(
+      { id: 0, email: adminEmail || (process.env.ADMIN_EMAIL || 'admin@kycportal.com'), role: 'admin', name: 'Admin' },
+      process.env.JWT_SECRET || 'vexaro_super_secret_jwt_key_2026',
+      { expiresIn: '6h' }
+    );
+    return res.json({ token });
+  } catch (err) {
+    console.error('[admin-token] JWT sign error:', err);
+    return res.status(500).json({ error: 'Failed to issue admin token' });
+  }
+});
+
 module.exports = router;

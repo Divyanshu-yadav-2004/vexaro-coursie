@@ -449,7 +449,12 @@ function persistAdminCacheToSession(users, records, activities) {
     } else if (typeof window !== 'undefined' && window.safeStorage?.setItem) {
       window.safeStorage.setItem(sessionStorage, ADMIN_SESSION_CACHE_KEY, cachePayload);
     } else {
-      sessionStorage.setItem(ADMIN_SESSION_CACHE_KEY, JSON.stringify(cachePayload));
+      try {
+        sessionStorage.setItem(ADMIN_SESSION_CACHE_KEY, JSON.stringify(cachePayload));
+      } catch (quotaErr) {
+        console.warn('[Admin Cache] Admin session cache skipped (storage quota):', quotaErr.message);
+        try { sessionStorage.removeItem(ADMIN_SESSION_CACHE_KEY); } catch {}
+      }
     }
   } catch (err) {
     // Graceful fallback: Never crash the application if optional session caching fails
@@ -1139,8 +1144,47 @@ async function deleteKYC(id) {
   }
 }
 
+// In-memory cache for the admin JWT (not persisted — cleared on page reload)
+let _adminJwtCache = null;
+
+/**
+ * Obtain a JWT for admin-level API calls from the admin HTML pages.
+ * The admin session in sessionStorage is already verified via SHA-256 password
+ * check (auth.js). This exchanges that verified session for a backend JWT so
+ * protected API routes (e.g. /api/email/test in production) accept the request.
+ */
+async function getAdminJwt() {
+  // Prefer a real user JWT already stored (e.g. from the React app login)
+  const stored = localStorage.getItem('vexaro_token');
+  if (stored) return stored;
+
+  // Return in-memory cached admin JWT if still valid-ish (treat as 6h lifetime)
+  if (_adminJwtCache) return _adminJwtCache;
+
+  // Verify we have an active admin session before requesting a token
+  const session = (typeof getSession === 'function') ? getSession() : null;
+  if (!session || session.role !== 'admin') return null;
+
+  try {
+    const res = await fetch(`${getBackendApiBase()}/auth/admin-token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adminEmail: session.email || 'admin@kycportal.com' })
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => ({}));
+    if (data.token) {
+      _adminJwtCache = data.token;
+      return data.token;
+    }
+  } catch (err) {
+    console.warn('[sendTestEmail] Failed to get admin JWT:', err.message);
+  }
+  return null;
+}
+
 async function sendTestEmail(email, type = 'welcome', options = {}) {
-  const token = localStorage.getItem('vexaro_token');
+  const token = await getAdminJwt();
   const res = await fetch(`${getBackendApiBase()}/email/test`, {
     method: 'POST',
     headers: {
