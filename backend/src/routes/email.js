@@ -13,6 +13,7 @@ const {
   sendKycRejectedEmail,
   sendPasswordResetEmail,
   sendSecurityNotificationEmail,
+  emailHealthCheck,
 } = require('../services/email');
 
 const authMiddleware = require('../middleware/auth');
@@ -34,6 +35,38 @@ const prodAuthGuard = (req, res, next) => {
   }
   next();
 };
+
+// ─── GET /api/email/health ──────────────────────────────────────
+// Email system health check (separate from general app health)
+router.get('/health', async (req, res) => {
+  try {
+    const health = await emailHealthCheck();
+    const statusCode = health.status === 'healthy' ? 200 : 503;
+    // Don't expose sensitive config in response
+    const safeResponse = {
+      status: health.status,
+      timestamp: health.timestamp,
+      connectivity: health.connectivity,
+      configuration: {
+        configured: health.configuration.configured,
+        host: health.configuration.host ? '[configured]' : null,
+        port: health.configuration.port,
+        secure: health.configuration.secure,
+      },
+      details: health.details,
+    };
+    return res.status(statusCode).json(safeResponse);
+  } catch (err) {
+    console.error('[email:health] Health check failed:', err);
+    return res.status(503).json({
+      status: 'error',
+      timestamp: new Date().toISOString(),
+      connectivity: { reachable: false, authenticated: false, latencyMs: null },
+      configuration: { configured: false },
+      details: 'Health check failed',
+    });
+  }
+});
 
 // ─── GET /api/email/preview ───────────────────────────────────
 // Preview rendered email templates directly in browser

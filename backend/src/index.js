@@ -10,11 +10,20 @@ const userRoutes = require('./routes/users');
 const syncRoutes  = require('./routes/sync');
 const whatsappRoutes = require('./routes/whatsapp');
 const emailRoutes = require('./routes/email');
+const { getEmailService } = require('./services/email');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 const BODY_LIMIT_MB = process.env.BODY_LIMIT_MB || 30;
 const BODY_LIMIT = `${BODY_LIMIT_MB}mb`;
+
+// ─── Email Service Startup Initialization ──────────────────────
+const emailService = getEmailService();
+if (emailService.isConfigured()) {
+  console.log('[EMAIL] Email service initialized and ready');
+} else {
+  console.warn('[EMAIL] Email service not fully configured — check SMTP environment variables');
+}
 
 // ─── CORS ─────────────────────────────────────────────────────
 const ALLOWED_ORIGINS = [
@@ -131,5 +140,31 @@ process.on('uncaughtException', (err) => {
 process.on('unhandledRejection', (reason) => {
   console.error('[SERVER ERROR] Unhandled promise rejection:', reason?.message || reason);
 });
+
+// ─── Graceful Shutdown ────────────────────────────────────────
+async function shutdown(signal) {
+  console.log(`\n[SERVER] ${signal} received, shutting down gracefully...`);
+  server.close(async () => {
+    console.log('[SERVER] HTTP server closed');
+    try {
+      await emailService.close();
+      await pool.end();
+      console.log('[SERVER] Database pool and email service closed');
+      process.exit(0);
+    } catch (err) {
+      console.error('[SERVER] Error during shutdown:', err.message);
+      process.exit(1);
+    }
+  });
+
+  // Force close after 10 seconds
+  setTimeout(() => {
+    console.error('[SERVER] Forced shutdown after timeout');
+    process.exit(1);
+  }, 10000);
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 module.exports = app;
