@@ -289,6 +289,87 @@ test('sendEmail deduplicates within window', async () => {
   assert.equal(result2.reason, 'deduplicated');
 });
 
+test('sendEmail does not deduplicate failed config attempts — retry works after config fix', async () => {
+  // First: simulate missing config (no mock transporter patched)
+  clearTestEnv();
+  resetEmailService();
+
+  const dedupeKey = 'config-fix-retry-key';
+  const result1 = await sendEmail({
+    to: 'test@example.com',
+    subject: 'Test 1',
+    html: '<p>Test 1</p>',
+    dedupeKey,
+    emailType: 'test email',
+  });
+
+  assert.equal(result1.sent, false);
+  assert.equal(result1.skipped, true);
+  assert.equal(result1.reason, 'email_not_configured');
+
+  // Second: now configure and patch transporter - should NOT be deduplicated
+  setupTestEnv();
+  const mockTransporter = createMockTransporter();
+  patchNodemailer(mockTransporter);
+  resetEmailService();
+
+  const result2 = await sendEmail({
+    to: 'test@example.com',
+    subject: 'Test 2',
+    html: '<p>Test 2</p>',
+    dedupeKey,
+    emailType: 'test email',
+  });
+
+  assert.equal(result2.sent, true);
+  assert.equal(result2.skipped, false);
+  assert.ok(result2.messageId);
+});
+
+test('sendEmail does not deduplicate failed send attempts (auth failure)', async () => {
+  let attemptCount = 0;
+  const mockTransporter = createMockTransporter({
+    sendMailImpl: async () => {
+      attemptCount++;
+      const err = new Error('Authentication failed');
+      err.code = 'EAUTH';
+      throw err;
+    },
+  });
+  patchNodemailer(mockTransporter);
+  resetEmailService();
+
+  const dedupeKey = 'auth-fail-retry-key';
+  const result1 = await sendEmail({
+    to: 'test@example.com',
+    subject: 'Test 1',
+    html: '<p>Test 1</p>',
+    dedupeKey,
+    emailType: 'test email',
+  });
+
+  assert.equal(result1.sent, false);
+  assert.equal(result1.errorCode, EMAIL_ERROR_CODES.AUTH_FAILED);
+  assert.equal(attemptCount, 1);
+
+  // Replace transporter with working one - should NOT be deduplicated
+  const workingTransporter = createMockTransporter();
+  patchNodemailer(workingTransporter);
+  resetEmailService();
+
+  const result2 = await sendEmail({
+    to: 'test@example.com',
+    subject: 'Test 2',
+    html: '<p>Test 2</p>',
+    dedupeKey,
+    emailType: 'test email',
+  });
+
+  assert.equal(result2.sent, true);
+  assert.equal(result2.skipped, false);
+  assert.ok(result2.messageId);
+});
+
 // ─── Retry Logic Tests ─────────────────────────────────────────
 
 test('sendEmail retries on connection timeout', async () => {

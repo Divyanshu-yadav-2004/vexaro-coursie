@@ -883,17 +883,17 @@ class EmailService {
       return { sent: false, skipped: true, error: errorMsg, reason: 'invalid_email', errorCode: EMAIL_ERROR_CODES.INVALID_RECIPIENT };
     }
 
+    if (!this.isConfigured()) {
+      console.error(`${logPrefix} failed for ${to}: Email service not configured`);
+      console.error('[EMAIL ERROR] SMTP credentials not configured in environment');
+      return { sent: false, skipped: true, reason: 'email_not_configured', errorCode: EMAIL_ERROR_CODES.CONFIG_ERROR };
+    }
+
     console.log(`${logPrefix} attempting to: ${to}`);
 
     if (dedupeKey && this.isDuplicate(dedupeKey)) {
       console.info(`${logPrefix} deduplicated — suppressed repeat send to ${to} (${dedupeKey})`);
       return { sent: false, skipped: true, reason: 'deduplicated' };
-    }
-
-    if (!this.isConfigured()) {
-      console.error(`${logPrefix} failed for ${to}: Email service not configured`);
-      console.error('[EMAIL ERROR] SMTP credentials not configured in environment');
-      return { sent: false, skipped: true, reason: 'email_not_configured', errorCode: EMAIL_ERROR_CODES.CONFIG_ERROR };
     }
 
     const mailOptions = {
