@@ -1,7 +1,8 @@
 'use strict';
 require('dotenv').config();
 
-const nodemailer = require('nodemailer');
+const { randomUUID } = require('crypto');
+const { EmailIdempotencyStore, EmailSender, EMAIL_ERROR_CODES, DEFINITE_FAILURE_CODES, IDEMPOTENCY_TTL_MS, LEASE_DURATION_MS } = require('./emailIdempotency');
 
 const BRAND = {
   orange:     '#e85d04',
@@ -42,17 +43,8 @@ const SUPPORT_EMAIL =
 
 const CURRENT_YEAR = new Date().getFullYear();
 
-const EMAIL_ERROR_CODES = {
-  AUTH_FAILED: 'AUTH_FAILED',
-  CONNECTION_FAILED: 'CONNECTION_FAILED',
-  CONNECTION_TIMEOUT: 'CONNECTION_TIMEOUT',
-  INVALID_RECIPIENT: 'INVALID_RECIPIENT',
-  RATE_LIMITED: 'RATE_LIMITED',
-  TEMPORARY_REJECTION: 'TEMPORARY_REJECTION',
-  TEMPLATE_ERROR: 'TEMPLATE_ERROR',
-  CONFIG_ERROR: 'CONFIG_ERROR',
-  UNKNOWN_ERROR: 'UNKNOWN_ERROR',
-};
+const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
+const BREVO_API_TIMEOUT_MS = 15000;
 
 const RETRYABLE_ERROR_CODES = new Set([
   EMAIL_ERROR_CODES.CONNECTION_FAILED,
@@ -66,22 +58,23 @@ const MAX_DEDUPE_ENTRIES = 500;
 
 class EmailService {
   constructor() {
-    this.transporter = null;
-    this.config = null;
-    this.dedupeCache = new Map();
+    this.apiKey = null;
+    this.fromName = 'Vexaro';
+    this.fromEmail = SUPPORT_EMAIL;
     this.initialized = false;
     this.healthCheckCache = { status: 'unknown', lastCheck: 0, details: null };
     this.HEALTH_CHECK_TTL_MS = 60 * 1000;
+    this.idempotencyStore = new EmailIdempotencyStore();
+    this.emailSender = new EmailSender(this, this.idempotencyStore);
   }
 
-  static getErrorCode(error) {
+  static getErrorCode(error, responseCode) {
     if (!error) return EMAIL_ERROR_CODES.UNKNOWN_ERROR;
 
     const message = error.message?.toLowerCase() || '';
     const code = error.code?.toLowerCase() || '';
-    const responseCode = error.responseCode || error.statusCode || error.status;
 
-    if (code === 'eauth' || message.includes('auth') || message.includes('credentials') || message.includes('password')) {
+    if (responseCode === 401 || code === 'unauthorized' || message.includes('unauthorized') || message.includes('invalid api key') || message.includes('authentication')) {
       return EMAIL_ERROR_CODES.AUTH_FAILED;
     }
     if (code === 'etimedout' || code === 'esocket' || message.includes('timeout') || message.includes('timed out')) {
@@ -91,21 +84,18 @@ class EmailService {
         message.includes('connection refused') || message.includes('network') || message.includes('econn')) {
       return EMAIL_ERROR_CODES.CONNECTION_FAILED;
     }
-    if (responseCode === 421 || responseCode === 450 || responseCode === 451 ||
+    if (responseCode === 429 || responseCode === 450 || responseCode === 451 ||
         message.includes('rate limit') || message.includes('too many') || message.includes('throttle')) {
       return EMAIL_ERROR_CODES.RATE_LIMITED;
     }
-    // 5xx errors and 450/451 (which are handled above as RATE_LIMITED)
-    // 550, 551, 552, 553, 554 are permanent failures - invalid recipient
     if (responseCode >= 500 && responseCode < 600) {
       if (responseCode === 550 || responseCode === 551 || responseCode === 552 || responseCode === 553 || responseCode === 554) {
         return EMAIL_ERROR_CODES.INVALID_RECIPIENT;
       }
       return EMAIL_ERROR_CODES.TEMPORARY_REJECTION;
     }
-    // 4xx errors (except 421, 450, 451 handled above)
     if (responseCode >= 400 && responseCode < 500) {
-      if (message.includes('recipient') || message.includes('address') || message.includes('mailbox')) {
+      if (message.includes('recipient') || message.includes('address') || message.includes('mailbox') || message.includes('invalid email')) {
         return EMAIL_ERROR_CODES.INVALID_RECIPIENT;
       }
       return EMAIL_ERROR_CODES.TEMPORARY_REJECTION;
@@ -121,97 +111,43 @@ class EmailService {
   }
 
   loadConfig() {
-    const host = process.env.SMTP_HOST || process.env.EMAIL_HOST;
-    const user = process.env.SMTP_USER || process.env.EMAIL_USER;
-    const rawPass = process.env.SMTP_PASSWORD || process.env.SMTP_PASS || process.env.EMAIL_PASS || '';
-    const pass = rawPass.replace(/\s+/g, '');
-    const port = parseInt(process.env.SMTP_PORT || process.env.EMAIL_PORT || '465', 10);
-    const secureStr = process.env.SMTP_SECURE || process.env.EMAIL_SECURE;
-    const secure = secureStr !== undefined ? secureStr !== 'false' : port === 465;
+    this.apiKey = process.env.BREVO_API_KEY?.trim();
+    this.fromName = process.env.SMTP_FROM_NAME || process.env.EMAIL_FROM_NAME || 'Vexaro';
+    const supportEmail = process.env.VEXARO_SUPPORT_EMAIL || 'vexarocouriersolution@gmail.com';
+    this.fromEmail = process.env.SMTP_FROM_EMAIL || process.env.EMAIL_FROM_ADDRESS || supportEmail;
 
-    const fromName = process.env.SMTP_FROM_NAME || process.env.EMAIL_FROM_NAME || 'Vexaro';
-    const fromEmail = process.env.SMTP_FROM_EMAIL || process.env.EMAIL_FROM_ADDRESS || user || SUPPORT_EMAIL;
-
-    return { host, user, pass, port, secure, fromName, fromEmail };
+    return { apiKey: this.apiKey, fromName: this.fromName, fromEmail: this.fromEmail };
   }
 
   validateConfig(config) {
     const missing = [];
-    if (!config.host) missing.push('SMTP_HOST/EMAIL_HOST');
-    if (!config.user) missing.push('SMTP_USER/EMAIL_USER');
-    if (!config.pass) missing.push('SMTP_PASSWORD/SMTP_PASS/EMAIL_PASS');
+    if (!config.apiKey) missing.push('BREVO_API_KEY');
     return missing;
-  }
-
-  createTransporter(config) {
-    return nodemailer.createTransport({
-      host: config.host,
-      port: config.port,
-      secure: config.secure,
-      auth: { user: config.user, pass: config.pass },
-      tls: { rejectUnauthorized: true },
-      connectionTimeout: 10000,
-      greetingTimeout: 5000,
-      socketTimeout: 30000,
-      pool: true,
-      maxConnections: 5,
-      maxMessages: 100,
-      rateDelta: 1000,
-      rateLimit: 10,
-    });
   }
 
   initialize() {
     if (this.initialized) return true;
 
-    this.config = this.loadConfig();
-    const missing = this.validateConfig(this.config);
+    this.loadConfig();
+    const missing = this.validateConfig({ apiKey: this.apiKey });
 
     if (missing.length > 0) {
-      console.error(`[EMAIL] SMTP configuration incomplete: Missing ${missing.join(', ')}`);
+      console.error(`[EMAIL] Brevo configuration incomplete: Missing ${missing.join(', ')}`);
       this.initialized = false;
       return false;
     }
 
-    try {
-      this.transporter = this.createTransporter(this.config);
-      this.transporter.on('idle', () => {
-        // Connection pool idle
-      });
-      this.transporter.on('error', (err) => {
-        console.error('[EMAIL] Transporter error:', err.message);
-      });
-      this.initialized = true;
-      console.log('[EMAIL] Email service initialized successfully');
-      return true;
-    } catch (err) {
-      console.error('[EMAIL] Failed to create transporter:', err.message);
-      this.initialized = false;
-      return false;
-    }
+    this.initialized = true;
+    console.log('[EMAIL] Email service initialized successfully (Brevo API with PostgreSQL idempotency)');
+    return true;
   }
 
   isConfigured() {
-    return this.initialized && this.transporter !== null;
+    return this.initialized && this.apiKey !== null;
   }
 
   getFromAddress() {
-    if (!this.config) this.config = this.loadConfig();
-    return `"${this.config.fromName}" <${this.config.fromEmail}>`;
-  }
-
-  isDuplicate(key) {
-    if (!key) return false;
-    const lastSent = this.dedupeCache.get(key);
-    if (lastSent && Date.now() - lastSent < DEDUPE_WINDOW_MS) return true;
-    this.dedupeCache.set(key, Date.now());
-    if (this.dedupeCache.size > MAX_DEDUPE_ENTRIES) {
-      const cutoff = Date.now() - DEDUPE_WINDOW_MS * 2;
-      for (const [k, ts] of this.dedupeCache) {
-        if (ts < cutoff) this.dedupeCache.delete(k);
-      }
-    }
-    return false;
+    return { name: this.fromName, email: this.fromEmail };
   }
 
   formatDate(date) {
@@ -237,8 +173,9 @@ class EmailService {
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, "&quot;")
+      .replace(/"/g, "&quot;");
   }
+
   extractUserName(user) {
     if (!user) return 'Applicant';
     if (user.name && typeof user.name === 'string' && user.name.trim()) return user.name.trim();
@@ -452,12 +389,12 @@ class EmailService {
   infoBox(content, bgColor, borderColor, textColor) {
     return `<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%"
    style="background:${bgColor};border:1.5px solid ${borderColor};border-radius:8px;margin:16px 0;">
-    <tr>
-      <td style="padding:14px 18px;font-size:13px;color:${textColor};line-height:1.7;">
-        ${content}
-      </td>
-    </tr>
-  </table>`;
+   <tr>
+     <td style="padding:14px 18px;font-size:13px;color:${textColor};line-height:1.7;">
+       ${content}
+     </td>
+   </tr>
+ </table>`;
   }
 
   buildWelcomeHtml({ name, userId }) {
@@ -775,9 +712,9 @@ class EmailService {
       ? `<tr>
           <td style="padding:10px 16px;font-size:11px;color:${BRAND.textMuted};font-weight:700;
                      text-transform:uppercase;letter-spacing:0.8px;border-bottom:1px solid ${BRAND.border};
-                     white-space:nowrap;width:40%;background:#f8fafc;">Device / Browser</td>
+                     white_space:nowrap;width:40%;background:#f8fafc;">Device / Browser</td>
           <td style="padding:10px 16px;font-size:14px;color:${BRAND.text};font-weight:600;
-                     border-bottom:1px solid ${BRAND.border};">${this.escapeHtml(deviceInfo)}</td>
+                     border_bottom:1px solid ${BRAND.border};">${this.escapeHtml(deviceInfo)}</td>
         </tr>`
       : '';
 
@@ -815,21 +752,21 @@ class EmailService {
           <tr>
             <td style="padding:10px 16px;font-size:11px;color:${BRAND.textMuted};font-weight:700;
                        text-transform:uppercase;letter-spacing:0.8px;border-bottom:1px solid ${BRAND.border};
-                       white-space:nowrap;width:40%;background:#f8fafc;">Event</td>
+                       white_space:nowrap;width:40%;background:#f8fafc;">Event</td>
             <td style="padding:10px 16px;font-size:14px;color:${BRAND.text};font-weight:600;
                        border-bottom:1px solid ${BRAND.border};">${safeEvent}</td>
           </tr>
           <tr>
             <td style="padding:10px 16px;font-size:11px;color:${BRAND.textMuted};font-weight:700;
                        text-transform:uppercase;letter-spacing:0.8px;border-bottom:1px solid ${BRAND.border};
-                       white-space:nowrap;background:#f8fafc;">Account</td>
+                       white_space:nowrap;background:#f8fafc;">Account</td>
             <td style="padding:10px 16px;font-size:14px;color:${BRAND.text};font-weight:600;
                        border-bottom:1px solid ${BRAND.border};">${fullName}</td>
           </tr>
           <tr>
             <td style="padding:10px 16px;font-size:11px;color:${BRAND.textMuted};font-weight:700;
                        text-transform:uppercase;letter-spacing:0.8px;border-bottom:1px solid ${BRAND.border};
-                       white-space:nowrap;background:#f8fafc;">Date & Time</td>
+                       white_space:nowrap;background:#f8fafc;">Date & Time</td>
             <td style="padding:10px 16px;font-size:14px;color:${BRAND.text};font-weight:600;
                        border-bottom:1px solid ${BRAND.border};">${timeStr}</td>
           </tr>
@@ -855,13 +792,13 @@ class EmailService {
 
   buildSystemTestHtml(toEmail) {
     return this.baseLayout({
-      preheader: 'Vexaro email system test — SMTP working correctly',
+      preheader: 'Vexaro email system test — Brevo API working correctly',
       headerSubtitle: 'Email System Test',
       body: `
         <p style="margin:0 0 18px;font-size:16px;color:${BRAND.text};font-weight:600;">Hello,</p>
         <p style="margin:0 0 18px;font-size:14px;color:${BRAND.textMuted};line-height:1.75;">
           This is a test email from Vexaro Courier Solution Private Limited. It confirms that
-          the SMTP configuration and email delivery pipeline are working correctly.
+          the Brevo API configuration and email delivery pipeline are working correctly.
         </p>
         ${this.infoCard([
           ['Recipient', this.escapeHtml(toEmail)],
@@ -875,67 +812,7 @@ class EmailService {
   }
 
   async sendEmail({ to, subject, html, dedupeKey = null, emailType = 'email' }) {
-    const logPrefix = `[EMAIL] ${emailType}`;
-
-    if (!to || typeof to !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to.trim())) {
-      const errorMsg = `Invalid recipient email address "${to}"`;
-      console.error(`${logPrefix} failed: ${errorMsg}`);
-      return { sent: false, skipped: true, error: errorMsg, reason: 'invalid_email', errorCode: EMAIL_ERROR_CODES.INVALID_RECIPIENT };
-    }
-
-    if (!this.isConfigured()) {
-      console.error(`${logPrefix} failed for ${to}: Email service not configured`);
-      console.error('[EMAIL ERROR] SMTP credentials not configured in environment');
-      return { sent: false, skipped: true, reason: 'email_not_configured', errorCode: EMAIL_ERROR_CODES.CONFIG_ERROR };
-    }
-
-    console.log(`${logPrefix} attempting to: ${to}`);
-
-    if (dedupeKey && this.isDuplicate(dedupeKey)) {
-      console.info(`${logPrefix} deduplicated — suppressed repeat send to ${to} (${dedupeKey})`);
-      return { sent: false, skipped: true, reason: 'deduplicated' };
-    }
-
-    const mailOptions = {
-      from: this.getFromAddress(),
-      to: to.trim(),
-      subject,
-      html,
-      headers: {
-        'X-Mailer': 'Vexaro KYC Portal',
-        'X-Priority': '3',
-      },
-    };
-
-    const maxAttempts = 3;
-    const baseDelayMs = 1000;
-    let lastError = null;
-    let lastErrorCode = null;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const info = await this.transporter.sendMail(mailOptions);
-        console.log(`${logPrefix} sent successfully: ${info.messageId}`);
-        return { sent: true, skipped: false, messageId: info.messageId };
-      } catch (err) {
-        lastError = err;
-        lastErrorCode = EmailService.getErrorCode(err);
-        console.error(`${logPrefix} send attempt ${attempt}/${maxAttempts} failed for ${to}: ${err.message} (code: ${lastErrorCode})`);
-
-        if (attempt < maxAttempts && EmailService.isRetryable(lastErrorCode)) {
-          const delay = baseDelayMs * Math.pow(2, attempt - 1) + Math.random() * 500;
-          console.log(`${logPrefix} retrying in ${Math.round(delay)}ms...`);
-          await new Promise(r => setTimeout(r, delay));
-        } else if (!EmailService.isRetryable(lastErrorCode)) {
-          console.log(`${logPrefix} non-retryable error (${lastErrorCode}), stopping retries`);
-          break;
-        }
-      }
-    }
-
-    console.error(`${logPrefix} failed for ${to} after ${maxAttempts} attempt(s)`);
-    console.error(`${logPrefix} final error: ${lastError?.message || 'SMTP delivery failed'} (code: ${lastErrorCode})`);
-    return { sent: false, skipped: false, error: lastError?.message || 'SMTP delivery failed', errorCode: lastErrorCode };
+    return this.emailSender.sendWithIdempotency({ to, subject, html, dedupeKey, emailType });
   }
 
   async sendWelcomeEmail(user) {
@@ -1071,10 +948,8 @@ class EmailService {
       timestamp: new Date().toISOString(),
       configuration: {
         configured: this.isConfigured(),
-        host: this.config?.host || null,
-        port: this.config?.port || null,
-        secure: this.config?.secure || null,
-        fromEmail: this.config?.fromEmail || null,
+        apiUrl: BREVO_API_URL,
+        fromEmail: this.fromEmail,
       },
       connectivity: { reachable: false, authenticated: false, latencyMs: null },
       details: null,
@@ -1082,36 +957,61 @@ class EmailService {
 
     if (!this.isConfigured()) {
       result.status = 'misconfigured';
-      result.details = 'SMTP credentials not configured';
+      result.details = 'BREVO_API_KEY not configured';
       this.healthCheckCache = { status: result.status, lastCheck: now, details: result };
       return result;
     }
 
     try {
       const start = Date.now();
-      await this.transporter.verify();
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), BREVO_API_TIMEOUT_MS);
+
+      const response = await fetch('https://api.brevo.com/v3/account', {
+        method: 'GET',
+        headers: {
+          'api-key': this.apiKey,
+          'Accept': 'application/json',
+        },
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
       const latency = Date.now() - start;
-      result.connectivity.reachable = true;
-      result.connectivity.authenticated = true;
-      result.connectivity.latencyMs = latency;
-      result.status = 'healthy';
-      result.details = `SMTP connection verified (${latency}ms)`;
+
+      if (response.ok) {
+        result.connectivity.reachable = true;
+        result.connectivity.authenticated = true;
+        result.connectivity.latencyMs = latency;
+        result.status = 'healthy';
+        result.details = `Brevo API verified (${latency}ms)`;
+      } else if (response.status === 401) {
+        result.connectivity.reachable = true;
+        result.connectivity.authenticated = false;
+        result.status = 'auth_failed';
+        result.details = 'Brevo API authentication failed (invalid API key)';
+      } else {
+        result.connectivity.reachable = true;
+        result.connectivity.authenticated = false;
+        result.status = 'error';
+        result.details = `Brevo API returned ${response.status}: ${response.statusText}`;
+      }
     } catch (err) {
       result.connectivity.reachable = false;
       result.connectivity.authenticated = false;
-      const errorCode = EmailService.getErrorCode(err);
+      const errorCode = EmailService.getErrorCode(err, err.name === 'AbortError' ? 'timeout' : null);
       if (errorCode === EMAIL_ERROR_CODES.AUTH_FAILED) {
         result.status = 'auth_failed';
-        result.details = 'SMTP authentication failed';
+        result.details = 'Brevo API authentication failed';
       } else if (errorCode === EMAIL_ERROR_CODES.CONNECTION_TIMEOUT) {
         result.status = 'timeout';
-        result.details = 'SMTP connection timeout';
+        result.details = 'Brevo API connection timeout';
       } else if (errorCode === EMAIL_ERROR_CODES.CONNECTION_FAILED) {
         result.status = 'unreachable';
-        result.details = 'SMTP server unreachable';
+        result.details = 'Brevo API server unreachable';
       } else {
         result.status = 'error';
-        result.details = err.message || 'SMTP verification failed';
+        result.details = err.message || 'Brevo API verification failed';
       }
     }
 
@@ -1120,12 +1020,8 @@ class EmailService {
   }
 
   async close() {
-    if (this.transporter) {
-      this.transporter.close();
-      this.transporter = null;
-      this.initialized = false;
-      console.log('[EMAIL] Email service closed');
-    }
+    this.initialized = false;
+    console.log('[EMAIL] Email service closed');
   }
 }
 
@@ -1184,6 +1080,8 @@ module.exports = {
   emailHealthCheck,
   getEmailService,
   EMAIL_ERROR_CODES,
+  DEFINITE_FAILURE_CODES,
+  IDEMPOTENCY_TTL_MS,
   buildWelcomeHtml: (params) => emailService.buildWelcomeHtml(params),
   buildKycSubmittedHtml: (params) => emailService.buildKycSubmittedHtml(params),
   buildKycApprovedHtml: (params) => emailService.buildKycApprovedHtml(params),
